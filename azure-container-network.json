@@ -1,0 +1,358 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+
+  "parameters": {
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": { "description": "Azure region for all resources" }
+    },
+    "prefix": {
+      "type": "string",
+      "defaultValue": "ash",
+      "metadata": { "description": "Prefix for all resource names" }
+    },
+    "aksNodeCount": {
+      "type": "int",
+      "defaultValue": 2,
+      "metadata": { "description": "Number of AKS nodes" }
+    },
+    "aksNodeSize": {
+      "type": "string",
+      "defaultValue": "Standard_B2s",
+      "metadata": { "description": "AKS node VM size (B2s is cheapest for labs)" }
+    }
+  },
+
+  "variables": {
+    "vnetName":            "[concat(parameters('prefix'), '-vnet')]",
+    "aksSubnetName":       "aks-subnet",
+    "aciSubnetName":       "aci-subnet",
+    "bastionSubnetName":   "AzureBastionSubnet",
+    "nsgName":             "[concat(parameters('prefix'), '-nsg')]",
+    "acrName":             "[concat(parameters('prefix'), 'acr', uniqueString(resourceGroup().id))]",
+    "aksName":             "[concat(parameters('prefix'), '-aks')]",
+    "aksIdentityName":     "[concat(parameters('prefix'), '-aks-identity')]",
+    "logWorkspaceName":    "[concat(parameters('prefix'), '-logs')]",
+
+    "vnetAddressPrefix":   "10.0.0.0/16",
+    "aksSubnetPrefix":     "10.0.1.0/24",
+    "aciSubnetPrefix":     "10.0.2.0/24",
+    "bastionSubnetPrefix": "10.0.3.0/27",
+
+    "acrPullRoleId": "7f951dda-4ed3-4680-a7ca-43fe172d538d"
+  },
+
+  "resources": [
+
+    /* ─────────────────────────────────────────
+       1. LOG ANALYTICS WORKSPACE
+          - AKS monitoring lives here
+          - AZ-104: Container Insights sends data here
+    ───────────────────────────────────────── */
+    {
+      "type": "Microsoft.OperationalInsights/workspaces",
+      "apiVersion": "2022-10-01",
+      "name": "[variables('logWorkspaceName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "sku": { "name": "PerGB2018" },
+        "retentionInDays": 30
+      }
+    },
+
+    /* ─────────────────────────────────────────
+       2. NSG — attached to AKS subnet
+          - AZ-104: NSGs control inbound/outbound
+          - Rule: allow HTTPS in, deny everything else
+    ───────────────────────────────────────── */
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2023-04-01",
+      "name": "[variables('nsgName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "Allow-HTTPS-Inbound",
+            "properties": {
+              "priority": 100,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "Internet",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "443"
+            }
+          },
+          {
+            "name": "Allow-HTTP-Inbound",
+            "properties": {
+              "priority": 110,
+              "protocol": "Tcp",
+              "access": "Allow",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "Internet",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "80"
+            }
+          },
+          {
+            "name": "Deny-All-Inbound",
+            "properties": {
+              "priority": 4096,
+              "protocol": "*",
+              "access": "Deny",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "*",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "*"
+            }
+          }
+        ]
+      }
+    },
+
+    /* ─────────────────────────────────────────
+       3. VIRTUAL NETWORK + SUBNETS
+          - Azure CNI requires AKS pods to have real VNet IPs
+          - ACI subnet delegated so containers join this VNet
+          - AZ-104: Subnet delegation = service owns the subnet
+    ───────────────────────────────────────── */
+    {
+      "type": "Microsoft.Network/virtualNetworks",
+      "apiVersion": "2023-04-01",
+      "name": "[variables('vnetName')]",
+      "location": "[parameters('location')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkSecurityGroups', variables('nsgName'))]"
+      ],
+      "properties": {
+        "addressSpace": { "addressPrefixes": ["[variables('vnetAddressPrefix')]"] },
+        "subnets": [
+          {
+            "name": "[variables('aksSubnetName')]",
+            "properties": {
+              "addressPrefix": "[variables('aksSubnetPrefix')]",
+              "networkSecurityGroup": {
+                "id": "[resourceId('Microsoft.Network/networkSecurityGroups', variables('nsgName'))]"
+              }
+            }
+          },
+          {
+            "name": "[variables('aciSubnetName')]",
+            "properties": {
+              "addressPrefix": "[variables('aciSubnetPrefix')]",
+              /* Delegation = Microsoft.ContainerInstance owns this subnet */
+              "delegations": [
+                {
+                  "name": "aci-delegation",
+                  "properties": {
+                    "serviceName": "Microsoft.ContainerInstance/containerGroups"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "[variables('bastionSubnetName')]",
+            "properties": {
+              "addressPrefix": "[variables('bastionSubnetPrefix')]"
+            }
+          }
+        ]
+      }
+    },
+
+    /* ─────────────────────────────────────────
+       4. USER-ASSIGNED MANAGED IDENTITY for AKS
+          - AZ-104: User-assigned = standalone, reusable
+          - AKS uses this to pull images from ACR
+          - No passwords / service principal secrets needed
+    ───────────────────────────────────────── */
+    {
+      "type": "Microsoft.ManagedIdentity/userAssignedIdentities",
+      "apiVersion": "2023-01-31",
+      "name": "[variables('aksIdentityName')]",
+      "location": "[parameters('location')]"
+    },
+
+    /* ─────────────────────────────────────────
+       5. AZURE CONTAINER REGISTRY
+          - Standard SKU: supports geo-replication config (not enabled here)
+          - Premium SKU would add private endpoints + content trust
+          - Admin account DISABLED — managed identity is the right pattern
+    ───────────────────────────────────────── */
+    {
+      "type": "Microsoft.ContainerRegistry/registries",
+      "apiVersion": "2023-07-01",
+      "name": "[variables('acrName')]",
+      "location": "[parameters('location')]",
+      "sku": { "name": "Standard" },
+      "properties": {
+        "adminUserEnabled": false,
+        "publicNetworkAccess": "Enabled",
+        "zoneRedundancy": "Disabled"
+      }
+    },
+
+    /* ─────────────────────────────────────────
+       6. ROLE ASSIGNMENT — AcrPull on ACR
+          - Grants the AKS managed identity permission to pull images
+          - AZ-104: This is RBAC at resource scope
+          - Without this, AKS gets ImagePullBackOff errors
+    ───────────────────────────────────────── */
+    {
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceId('Microsoft.ContainerRegistry/registries', variables('acrName')), variables('aksIdentityName'), variables('acrPullRoleId'))]",
+      "scope": "[resourceId('Microsoft.ContainerRegistry/registries', variables('acrName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.ContainerRegistry/registries', variables('acrName'))]",
+        "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('aksIdentityName'))]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', variables('acrPullRoleId'))]",
+        "principalId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('aksIdentityName'))).principalId]",
+        "principalType": "ServicePrincipal"
+      }
+    },
+
+    /* ─────────────────────────────────────────
+       7. AKS CLUSTER
+          - Azure CNI networking: pods get real VNet IPs
+          - Managed identity auth (not legacy service principal)
+          - Container Insights enabled → sends logs to workspace
+          - AZ-104: Know the difference between kubenet vs Azure CNI
+    ───────────────────────────────────────── */
+    {
+      "type": "Microsoft.ContainerService/managedClusters",
+      "apiVersion": "2024-01-01",
+      "name": "[variables('aksName')]",
+      "location": "[parameters('location')]",
+      "identity": {
+        "type": "UserAssigned",
+        "userAssignedIdentities": {
+          "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('aksIdentityName'))]": {}
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetName'))]",
+        "[resourceId('Microsoft.ContainerRegistry/registries', variables('acrName'))]",
+        "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('aksIdentityName'))]",
+        "[resourceId('Microsoft.OperationalInsights/workspaces', variables('logWorkspaceName'))]"
+      ],
+      "properties": {
+        "dnsPrefix": "[concat(parameters('prefix'), '-aks')]",
+        "kubernetesVersion": "1.29",
+
+        "agentPoolProfiles": [
+          {
+            "name": "systempool",
+            "count": "[parameters('aksNodeCount')]",
+            "vmSize": "[parameters('aksNodeSize')]",
+            "osType": "Linux",
+            "mode": "System",
+            "vnetSubnetID": "[resourceId('Microsoft.Network/virtualNetworks/subnets', variables('vnetName'), variables('aksSubnetName'))]"
+          }
+        ],
+
+        /* Azure CNI — pods get VNet IPs, full network integration */
+        "networkProfile": {
+          "networkPlugin": "azure",
+          "networkPolicy": "azure",
+          "serviceCidr": "10.1.0.0/16",
+          "dnsServiceIP": "10.1.0.10"
+        },
+
+        /* Managed identity for kubelet (pulls from ACR) */
+        "identityProfile": {
+          "kubeletidentity": {
+            "resourceId": "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('aksIdentityName'))]",
+            "clientId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('aksIdentityName'))).clientId]",
+            "objectId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('aksIdentityName'))).principalId]"
+          }
+        },
+
+        /* Container Insights — sends metrics/logs to Log Analytics */
+        "addonProfiles": {
+          "omsagent": {
+            "enabled": true,
+            "config": {
+              "logAnalyticsWorkspaceResourceID": "[resourceId('Microsoft.OperationalInsights/workspaces', variables('logWorkspaceName'))]"
+            }
+          }
+        },
+
+        "enableRBAC": true
+      }
+    },
+
+    /* ─────────────────────────────────────────
+       8. ACI CONTAINER GROUP (in VNet)
+          - Deployed into ACI subnet (delegated)
+          - Private IP only — not exposed to internet
+          - AZ-104: ACI in VNet = no public IP, must set at deploy time
+    ───────────────────────────────────────── */
+    {
+      "type": "Microsoft.ContainerInstance/containerGroups",
+      "apiVersion": "2023-05-01",
+      "name": "[concat(parameters('prefix'), '-aci')]",
+      "location": "[parameters('location')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetName'))]"
+      ],
+      "properties": {
+        "containers": [
+          {
+            "name": "app",
+            "properties": {
+              "image": "mcr.microsoft.com/azuredocs/aci-helloworld",
+              "resources": {
+                "requests": { "cpu": 0.5, "memoryInGB": 0.5 }
+              },
+              "ports": [{ "port": 80 }]
+            }
+          }
+        ],
+        "osType": "Linux",
+        "restartPolicy": "Always",
+
+        /* Private networking — joins the VNet via delegated subnet */
+        "ipAddress": {
+          "type": "Private",
+          "ports": [{ "protocol": "TCP", "port": 80 }]
+        },
+        "subnetIds": [
+          {
+            "id": "[resourceId('Microsoft.Network/virtualNetworks/subnets', variables('vnetName'), variables('aciSubnetName'))]"
+          }
+        ]
+      }
+    }
+
+  ],
+
+  "outputs": {
+    "acrLoginServer": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.ContainerRegistry/registries', variables('acrName'))).loginServer]"
+    },
+    "aksName": {
+      "type": "string",
+      "value": "[variables('aksName')]"
+    },
+    "vnetId": {
+      "type": "string",
+      "value": "[resourceId('Microsoft.Network/virtualNetworks', variables('vnetName'))]"
+    },
+    "getKubeconfigCommand": {
+      "type": "string",
+      "value": "[concat('az aks get-credentials --resource-group <your-rg> --name ', variables('aksName'))]"
+    }
+  }
+}
