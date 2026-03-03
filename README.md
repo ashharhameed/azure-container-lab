@@ -147,7 +147,6 @@ docker push $ACR/myapp:v1
 az group delete --name ash-container-lab --yes --no-wait
 ```
 
-> ⚠️ AKS nodes (Standard_B2s × 2) cost ~$0.08/hr. Delete the resource group when done.
 
 ---
 
